@@ -28,7 +28,6 @@ from annotated_doc import Doc
 from fastapi import params, temp_pydantic_v1_params
 from fastapi._compat import (
     ModelField,
-    Undefined,
     _get_model_config,
     _model_dump,
     _normalize_errors,
@@ -278,10 +277,11 @@ async def serialize_response(
     else:
         return jsonable_encoder(response_content)
 
+
 async def get_request_body(
     request: Request,
     body_field: Optional[ModelField],
-    file_stack: AsyncExitStack[bool | None]
+    file_stack: AsyncExitStack[bool | None],
 ) -> Optional[Union[Dict[str, Any], FormData, bytes]]:
     # Read body and auto-close files
     if not body_field:
@@ -406,9 +406,7 @@ def get_request_handler(
                 raw_response.background = solved_result.background_tasks
             return raw_response
 
-        response_args: Dict[str, Any] = {
-            "background": solved_result.background_tasks
-        }
+        response_args: Dict[str, Any] = {"background": solved_result.background_tasks}
         # If status_code was set, use it, otherwise use the default from the
         # response class, in the case of redirect it's 307
         if solved_result.response.status_code:
