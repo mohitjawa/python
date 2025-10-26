@@ -65,6 +65,7 @@ from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import is_async_callable
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -277,6 +278,63 @@ async def serialize_response(
     else:
         return jsonable_encoder(response_content)
 
+async def get_request_body(
+    request: Request,
+    body_field: Optional[ModelField],
+    file_stack: AsyncExitStack[bool | None]
+) -> Optional[Union[Dict[str, Any], FormData, bytes]]:
+    # Read body and auto-close files
+    if not body_field:
+        return None
+    try:
+        is_body_form = body_field and isinstance(
+            body_field.field_info, (params.Form, temp_pydantic_v1_params.Form)
+        )
+        if is_body_form:
+            body = await request.form()
+            file_stack.push_async_callback(body.close)
+            return body
+
+        body_bytes = await request.body()
+        if not body_bytes:
+            return None
+
+        # If no content-type, assume JSON
+        content_type_value = request.headers.get("content-type")
+        if not content_type_value:
+            return await request.json()
+
+        message = email.message.Message()
+        message["content-type"] = content_type_value
+        if message.get_content_maintype() == "application":
+            subtype = message.get_content_subtype()
+            if subtype == "json" or subtype.endswith("+json"):
+                return await request.json()
+
+        return body_bytes
+    except json.JSONDecodeError as e:
+        validation_error = RequestValidationError(
+            [
+                {
+                    "type": "json_invalid",
+                    "loc": ("body", e.pos),
+                    "msg": "JSON decode error",
+                    "input": {},
+                    "ctx": {"error": e.msg},
+                }
+            ],
+            body=e.doc,
+        )
+        raise validation_error from e
+    except HTTPException:
+        # If a middleware raises an HTTPException, it should be raised again
+        raise
+    except Exception as e:
+        http_error = HTTPException(
+            status_code=400, detail="There was an error parsing the body"
+        )
+        raise http_error from e
+
 
 async def run_endpoint_function(
     *, dependant: Dependant, values: Dict[str, Any], is_coroutine: bool
@@ -308,9 +366,6 @@ def get_request_handler(
 ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
     assert dependant.call is not None, "dependant.call must be a function"
     is_coroutine = iscoroutinefunction(dependant.call)
-    is_body_form = body_field and isinstance(
-        body_field.field_info, (params.Form, temp_pydantic_v1_params.Form)
-    )
     if isinstance(response_class, DefaultPlaceholder):
         actual_response_class: Type[Response] = response_class.value
     else:
@@ -322,53 +377,7 @@ def get_request_handler(
             "fastapi_middleware_astack not found in request scope"
         )
 
-        # Read body and auto-close files
-        try:
-            body: Any = None
-            if body_field:
-                if is_body_form:
-                    body = await request.form()
-                    file_stack.push_async_callback(body.close)
-                else:
-                    body_bytes = await request.body()
-                    if body_bytes:
-                        json_body: Any = Undefined
-                        content_type_value = request.headers.get("content-type")
-                        if not content_type_value:
-                            json_body = await request.json()
-                        else:
-                            message = email.message.Message()
-                            message["content-type"] = content_type_value
-                            if message.get_content_maintype() == "application":
-                                subtype = message.get_content_subtype()
-                                if subtype == "json" or subtype.endswith("+json"):
-                                    json_body = await request.json()
-                        if json_body != Undefined:
-                            body = json_body
-                        else:
-                            body = body_bytes
-        except json.JSONDecodeError as e:
-            validation_error = RequestValidationError(
-                [
-                    {
-                        "type": "json_invalid",
-                        "loc": ("body", e.pos),
-                        "msg": "JSON decode error",
-                        "input": {},
-                        "ctx": {"error": e.msg},
-                    }
-                ],
-                body=e.doc,
-            )
-            raise validation_error from e
-        except HTTPException:
-            # If a middleware raises an HTTPException, it should be raised again
-            raise
-        except Exception as e:
-            http_error = HTTPException(
-                status_code=400, detail="There was an error parsing the body"
-            )
-            raise http_error from e
+        body = await get_request_body(request, body_field, file_stack)
 
         # Solve dependencies and run path operation function, auto-closing dependencies
         async_exit_stack = request.scope.get("fastapi_inner_astack")
